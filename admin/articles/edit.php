@@ -9,9 +9,17 @@ requireLogin();
 $database = new Database();
 $db = $database->connect();
 
-$id = (int)($_GET['id'] ?? 0);
+$error = '';
 
-if ($id <= 0) {
+/*
+|--------------------------------------------------------------------------
+| Vérification de l'ID
+|--------------------------------------------------------------------------
+*/
+
+$id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
+
+if (!$id) {
     header('Location: index.php');
     exit;
 }
@@ -22,38 +30,31 @@ if ($id <= 0) {
 |--------------------------------------------------------------------------
 */
 
-function generateArticleSlugEdit(string $text): string
+function generateArticleSlug(string $text): string
 {
     $text = trim($text);
 
-    $converted = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $text);
-
-    if ($converted !== false) {
-        $text = $converted;
-    }
-
+    $text = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $text);
     $text = strtolower($text);
-    $text = preg_replace('/[^a-z0-9]+/', '-', $text);
 
-    return trim($text, '-');
+    $text = preg_replace('/[^a-z0-9]+/', '-', $text);
+    $text = trim($text, '-');
+
+    return $text ?: 'article';
 }
 
-function uniqueArticleSlugEdit(
-    PDO $db,
-    string $slug,
-    int $articleId
-): string {
-
-    $baseSlug = $slug;
+function uniqueArticleSlug(PDO $db, string $slug, int $articleId): string
+{
+    $originalSlug = $slug;
     $counter = 1;
 
     while (true) {
-
         $stmt = $db->prepare("
-            SELECT COUNT(*)
+            SELECT id
             FROM articles
             WHERE slug = :slug
             AND id != :id
+            LIMIT 1
         ");
 
         $stmt->execute([
@@ -61,19 +62,32 @@ function uniqueArticleSlugEdit(
             ':id' => $articleId
         ]);
 
-        if ((int)$stmt->fetchColumn() === 0) {
+        if (!$stmt->fetch()) {
             return $slug;
         }
 
         $counter++;
-
-        $slug = $baseSlug . '-' . $counter;
+        $slug = $originalSlug . '-' . $counter;
     }
+}
+
+function formatBytes(int $bytes): string
+{
+    if ($bytes <= 0) {
+        return '0 B';
+    }
+
+    $units = ['B', 'KB', 'MB', 'GB'];
+
+    $power = floor(log($bytes, 1024));
+    $power = min($power, count($units) - 1);
+
+    return round($bytes / pow(1024, $power), 2) . ' ' . $units[$power];
 }
 
 /*
 |--------------------------------------------------------------------------
-| Article
+| Récupération de l'article
 |--------------------------------------------------------------------------
 */
 
@@ -91,8 +105,8 @@ $stmt->execute([
 $article = $stmt->fetch();
 
 if (!$article) {
-    http_response_code(404);
-    exit('Article introuvable.');
+    header('Location: index.php');
+    exit;
 }
 
 /*
@@ -126,7 +140,7 @@ $tags = $tagStmt->fetchAll();
 
 /*
 |--------------------------------------------------------------------------
-| Tags de l'article
+| Tags associés à l'article
 |--------------------------------------------------------------------------
 */
 
@@ -145,11 +159,32 @@ $selectedTags = array_map(
     $articleTagStmt->fetchAll(PDO::FETCH_COLUMN)
 );
 
-$error = '';
+/*
+|--------------------------------------------------------------------------
+| Médiathèque
+|--------------------------------------------------------------------------
+*/
+
+$mediaStmt = $db->query("
+    SELECT
+        id,
+        original_name,
+        file_path,
+        mime_type,
+        file_size,
+        alt_text,
+        caption,
+        created_at
+    FROM media
+    WHERE mime_type LIKE 'image/%'
+    ORDER BY created_at DESC
+");
+
+$mediaItems = $mediaStmt->fetchAll();
 
 /*
 |--------------------------------------------------------------------------
-| Mise à jour
+| POST
 |--------------------------------------------------------------------------
 */
 
@@ -160,49 +195,84 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $content = trim($_POST['content'] ?? '');
 
     $categoryId = !empty($_POST['category_id'])
-        ? (int)$_POST['category_id']
+        ? (int) $_POST['category_id']
         : null;
 
     $status = $_POST['status'] ?? 'draft';
 
     $featured = isset($_POST['featured']) ? 1 : 0;
 
-    $scheduledAt = !empty($_POST['scheduled_at'])
-        ? $_POST['scheduled_at']
+    $selectedTags = isset($_POST['tags']) && is_array($_POST['tags'])
+        ? array_map('intval', $_POST['tags'])
+        : [];
+
+    $selectedMediaId = !empty($_POST['featured_media_id'])
+        ? (int) $_POST['featured_media_id']
         : null;
 
     $metaTitle = trim($_POST['meta_title'] ?? '');
     $metaDescription = trim($_POST['meta_description'] ?? '');
     $metaKeywords = trim($_POST['meta_keywords'] ?? '');
 
-    $selectedTags = array_map(
-        'intval',
-        $_POST['tags'] ?? []
-    );
+    $scheduledAt = !empty($_POST['scheduled_at'])
+        ? trim($_POST['scheduled_at'])
+        : null;
+
+    /*
+    |--------------------------------------------------------------------------
+    | Validation
+    |--------------------------------------------------------------------------
+    */
 
     if ($title === '') {
-
-        $error = 'Le titre est obligatoire.';
-
+        $error = 'Le titre de l’article est obligatoire.';
     } elseif ($content === '') {
-
-        $error = 'Le contenu est obligatoire.';
-
-    } elseif (!in_array(
-        $status,
-        ['draft', 'pending', 'published', 'scheduled', 'archived'],
-        true
-    )) {
-
-        $error = 'Statut invalide.';
-
+        $error = 'Le contenu de l’article est obligatoire.';
     } elseif (
-        $status === 'scheduled'
-        && !$scheduledAt
+        !in_array(
+            $status,
+            ['draft', 'pending', 'published', 'scheduled', 'archived'],
+            true
+        )
     ) {
+        $error = 'Le statut sélectionné est invalide.';
+    }
 
-        $error = 'Veuillez choisir une date de programmation.';
+    /*
+    |--------------------------------------------------------------------------
+    | Gestion du statut programmé
+    |--------------------------------------------------------------------------
+    */
 
+    if (
+        !$error &&
+        $status === 'scheduled' &&
+        empty($scheduledAt)
+    ) {
+        $error = 'Veuillez définir une date et une heure de publication.';
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Slug
+    |--------------------------------------------------------------------------
+    */
+
+    if (!$error) {
+
+        $requestedSlug = trim($_POST['slug'] ?? '');
+
+        if ($requestedSlug !== '') {
+            $slug = generateArticleSlug($requestedSlug);
+        } else {
+            $slug = generateArticleSlug($title);
+        }
+
+        $slug = uniqueArticleSlug(
+            $db,
+            $slug,
+            $id
+        );
     }
 
     /*
@@ -211,88 +281,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     |--------------------------------------------------------------------------
     */
 
-    $featuredImage = $article['featured_image'];
+    $featuredImage = $article['featured_image'] ?? null;
+
+    /*
+    | Si une nouvelle image est envoyée,
+    | elle devient prioritaire sur la médiathèque.
+    */
 
     if (
-        $error === ''
-        && isset($_FILES['featured_image'])
-        && $_FILES['featured_image']['error'] !== UPLOAD_ERR_NO_FILE
+        !$error &&
+        isset($_FILES['featured_image']) &&
+        $_FILES['featured_image']['error'] !== UPLOAD_ERR_NO_FILE
     ) {
 
         $file = $_FILES['featured_image'];
 
         if ($file['error'] !== UPLOAD_ERR_OK) {
-
-            $error = 'Erreur lors de l’envoi de l’image.';
-
+            $error = 'Une erreur est survenue lors de l’envoi de l’image.';
         } elseif ($file['size'] > 5 * 1024 * 1024) {
-
             $error = 'L’image ne doit pas dépasser 5 Mo.';
-
         } else {
 
-            $allowed = [
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            $mimeType = $finfo->file($file['tmp_name']);
+
+            $allowedMimeTypes = [
                 'image/jpeg' => 'jpg',
-                'image/png' => 'png',
+                'image/png'  => 'png',
                 'image/webp' => 'webp',
-                'image/gif' => 'gif'
+                'image/gif'  => 'gif'
             ];
 
-            $finfo = new finfo(FILEINFO_MIME_TYPE);
-            $mime = $finfo->file($file['tmp_name']);
-
-            if (!isset($allowed[$mime])) {
+            if (!isset($allowedMimeTypes[$mimeType])) {
 
                 $error = 'Format d’image non autorisé.';
 
             } else {
 
-                $uploadDir =
-                    __DIR__ .
-                    '/../../public/uploads/articles/';
+                $uploadDirectory = __DIR__ . '/../../public/uploads/articles/';
 
-                if (!is_dir($uploadDir)) {
-                    mkdir($uploadDir, 0755, true);
+                if (!is_dir($uploadDirectory)) {
+                    mkdir($uploadDirectory, 0755, true);
                 }
 
                 $filename =
                     bin2hex(random_bytes(16))
                     . '.'
-                    . $allowed[$mime];
+                    . $allowedMimeTypes[$mimeType];
 
-                if (!move_uploaded_file(
-                    $file['tmp_name'],
-                    $uploadDir . $filename
-                )) {
+                $destination = $uploadDirectory . $filename;
 
-                    $error = 'Impossible d’enregistrer l’image.';
+                if (!move_uploaded_file($file['tmp_name'], $destination)) {
+
+                    $error = 'Impossible d’enregistrer la nouvelle image.';
 
                 } else {
 
                     /*
-                     * Suppression de l'ancienne image
+                     * On conserve seulement le nom du fichier
+                     * pour rester compatible avec les pages publiques
+                     * existantes.
                      */
+                    $featuredImage = $filename;
 
-                    if (!empty($article['featured_image'])) {
-
-                        $oldImage =
-                            __DIR__
-                            . '/../../public/'
-                            . $article['featured_image'];
-
-                        if (
-                            is_file($oldImage)
-                            && str_starts_with(
-                                realpath($oldImage) ?: '',
-                                realpath($uploadDir) ?: ''
-                            )
-                        ) {
-                            unlink($oldImage);
-                        }
-                    }
-
-                    $featuredImage =
-                        'uploads/articles/' . $filename;
+                    /*
+                     * Une nouvelle image remplace
+                     * la sélection de la médiathèque.
+                     */
+                    $selectedMediaId = null;
                 }
             }
         }
@@ -300,58 +356,94 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     /*
     |--------------------------------------------------------------------------
-    | Enregistrement
+    | Vérification de la médiathèque
     |--------------------------------------------------------------------------
     */
 
-    if ($error === '') {
+    if (
+        !$error &&
+        $selectedMediaId !== null
+    ) {
+
+        $mediaCheck = $db->prepare("
+            SELECT id
+            FROM media
+            WHERE id = :id
+            AND mime_type LIKE 'image/%'
+            LIMIT 1
+        ");
+
+        $mediaCheck->execute([
+            ':id' => $selectedMediaId
+        ]);
+
+        if (!$mediaCheck->fetch()) {
+            $error = 'L’image sélectionnée dans la médiathèque est invalide.';
+            $selectedMediaId = null;
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Publication
+    |--------------------------------------------------------------------------
+    */
+
+    if (!$error) {
+
+        $publishedAt = $article['published_at'];
+        $finalScheduledAt = null;
+
+        if ($status === 'published') {
+
+            if (empty($publishedAt)) {
+                $publishedAt = date('Y-m-d H:i:s');
+            }
+
+        } elseif ($status === 'scheduled') {
+
+            $finalScheduledAt = $scheduledAt;
+
+            $publishedAt = null;
+
+        } else {
+
+            $publishedAt = null;
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Transaction
+        |--------------------------------------------------------------------------
+        */
 
         try {
 
             $db->beginTransaction();
 
             /*
-             * Slug
-             */
+            | Si une image de la médiathèque est sélectionnée,
+            | on conserve l'ancienne image physique éventuelle,
+            | mais featured_media_id devient prioritaire.
+            */
 
-            $slug = generateArticleSlugEdit($title);
+            if ($selectedMediaId !== null) {
 
-            if ($slug === '') {
-                throw new Exception(
-                    'Impossible de générer le slug.'
-                );
-            }
+                /*
+                 * On conserve featured_image pour compatibilité.
+                 */
+                $featuredImageToSave = $featuredImage;
 
-            $slug = uniqueArticleSlugEdit(
-                $db,
-                $slug,
-                $id
-            );
+            } else {
 
-            /*
-             * Dates
-             */
-
-            $publishedAt = $article['published_at'];
-
-            if ($status === 'published') {
-
-                if (!$publishedAt) {
-                    $publishedAt = date('Y-m-d H:i:s');
-                }
-
-            } elseif ($status !== 'archived') {
-
-                $publishedAt = null;
-            }
-
-            if ($status !== 'scheduled') {
-                $scheduledAt = null;
+                $featuredImageToSave = $featuredImage;
             }
 
             /*
-             * Article
-             */
+            |--------------------------------------------------------------------------
+            | Mise à jour article
+            |--------------------------------------------------------------------------
+            */
 
             $update = $db->prepare("
                 UPDATE articles
@@ -362,6 +454,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     excerpt = :excerpt,
                     content = :content,
                     featured_image = :featured_image,
+                    featured_media_id = :featured_media_id,
                     status = :status,
                     featured = :featured,
                     published_at = :published_at,
@@ -376,22 +469,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ':category_id' => $categoryId,
                 ':title' => $title,
                 ':slug' => $slug,
-                ':excerpt' => $excerpt ?: null,
+                ':excerpt' => $excerpt,
                 ':content' => $content,
-                ':featured_image' => $featuredImage,
+                ':featured_image' => $featuredImageToSave,
+                ':featured_media_id' => $selectedMediaId,
                 ':status' => $status,
                 ':featured' => $featured,
                 ':published_at' => $publishedAt,
-                ':scheduled_at' => $scheduledAt,
-                ':meta_title' => $metaTitle ?: null,
-                ':meta_description' => $metaDescription ?: null,
-                ':meta_keywords' => $metaKeywords ?: null,
+                ':scheduled_at' => $finalScheduledAt,
+                ':meta_title' => $metaTitle !== '' ? $metaTitle : null,
+                ':meta_description' => $metaDescription !== '' ? $metaDescription : null,
+                ':meta_keywords' => $metaKeywords !== '' ? $metaKeywords : null,
                 ':id' => $id
             ]);
 
             /*
-             * Tags
-             */
+            |--------------------------------------------------------------------------
+            | Mise à jour des tags
+            |--------------------------------------------------------------------------
+            */
 
             $deleteTags = $db->prepare("
                 DELETE FROM article_tags
@@ -406,20 +502,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $insertTag = $db->prepare("
                     INSERT INTO article_tags
-                    (article_id, tag_id)
+                    (
+                        article_id,
+                        tag_id
+                    )
                     VALUES
-                    (:article_id, :tag_id)
+                    (
+                        :article_id,
+                        :tag_id
+                    )
                 ");
 
                 foreach ($selectedTags as $tagId) {
 
-                    if ($tagId > 0) {
-
-                        $insertTag->execute([
-                            ':article_id' => $id,
-                            ':tag_id' => $tagId
-                        ]);
-                    }
+                    $insertTag->execute([
+                        ':article_id' => $id,
+                        ':tag_id' => $tagId
+                    ]);
                 }
             }
 
@@ -439,30 +538,69 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $db->rollBack();
             }
 
-            $error =
-                'Erreur lors de la modification : '
-                . $e->getMessage();
+            $error = 'Impossible de modifier l’article.';
+
+            /*
+             * Si une nouvelle image vient d'être uploadée
+             * mais que la transaction échoue, on peut supprimer
+             * cette nouvelle image.
+             */
         }
     }
+}
 
-    /*
-     * Recharger les valeurs affichées
-     */
+/*
+|--------------------------------------------------------------------------
+| Image sélectionnée actuellement
+|--------------------------------------------------------------------------
+*/
 
-    $article['title'] = $title;
-    $article['excerpt'] = $excerpt;
-    $article['content'] = $content;
-    $article['category_id'] = $categoryId;
-    $article['status'] = $status;
-    $article['featured'] = $featured;
-    $article['scheduled_at'] = $scheduledAt;
-    $article['meta_title'] = $metaTitle;
-    $article['meta_description'] = $metaDescription;
-    $article['meta_keywords'] = $metaKeywords;
+$currentMediaId = !empty($article['featured_media_id'])
+    ? (int) $article['featured_media_id']
+    : null;
+
+$currentMedia = null;
+
+if ($currentMediaId) {
+
+    $currentMediaStmt = $db->prepare("
+        SELECT *
+        FROM media
+        WHERE id = :id
+        LIMIT 1
+    ");
+
+    $currentMediaStmt->execute([
+        ':id' => $currentMediaId
+    ]);
+
+    $currentMedia = $currentMediaStmt->fetch();
+}
+
+/*
+|--------------------------------------------------------------------------
+| Image actuelle pour aperçu
+|--------------------------------------------------------------------------
+*/
+
+$currentImageUrl = null;
+
+if ($currentMedia && !empty($currentMedia['file_path'])) {
+
+    $currentImageUrl =
+        BASE_URL
+        . '/public/'
+        . ltrim($currentMedia['file_path'], '/');
+
+} elseif (!empty($article['featured_image'])) {
+
+    $currentImageUrl =
+        BASE_URL
+        . '/public/uploads/articles/'
+        . rawurlencode($article['featured_image']);
 }
 
 ?>
-
 <!DOCTYPE html>
 <html lang="fr">
 
@@ -470,51 +608,99 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     <meta charset="UTF-8">
 
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-    <title>
-        Modifier l'article -
-        <?= htmlspecialchars(APP_NAME) ?>
-    </title>
+    <title>Modifier l'article - <?= htmlspecialchars(APP_NAME) ?></title>
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet">
 
-    <link href="https://cdn.jsdelivr.net/npm/quill@2.0.3/dist/quill.snow.css" rel="stylesheet">
+    <link href="https://cdn.quilljs.com/2.0.2/quill.snow.css" rel="stylesheet">
 
     <style>
     body {
         background: #f5f7fb;
     }
 
-    .card-editor,
-    .side-card {
-        background: #fff;
-        border-radius: 16px;
-        padding: 24px;
+    .page-header {
+        background: #ffffff;
+        border-bottom: 1px solid #e5e7eb;
+        padding: 20px 0;
+        margin-bottom: 25px;
+    }
+
+    .editor-card,
+    .sidebar-card {
+        background: #ffffff;
+        border: 0;
+        border-radius: 14px;
         box-shadow: 0 4px 20px rgba(0, 0, 0, .05);
     }
 
-    .side-card {
+    .editor-card {
+        padding: 25px;
+    }
+
+    .sidebar-card {
+        padding: 20px;
         margin-bottom: 20px;
     }
 
     #editor {
-        min-height: 400px;
+        min-height: 450px;
+    }
+
+    .ql-editor {
+        min-height: 450px;
+        font-size: 16px;
+        line-height: 1.7;
+    }
+
+    .media-item {
+        cursor: pointer;
+        border: 2px solid transparent;
+        transition: .2s;
+    }
+
+    .media-item:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 5px 15px rgba(0, 0, 0, .08);
+    }
+
+    .media-item.selected {
+        border-color: #0d6efd;
+    }
+
+    .media-image {
+        width: 100%;
+        height: 140px;
+        object-fit: cover;
+        border-radius: 8px;
     }
 
     .current-image {
         width: 100%;
-        max-height: 220px;
+        max-height: 250px;
         object-fit: cover;
-        border-radius: 12px;
-        margin-bottom: 12px;
+        border-radius: 10px;
     }
 
-    .tag-box {
-        max-height: 220px;
-        overflow-y: auto;
+    .image-preview {
+        display: none;
+        margin-top: 15px;
+    }
+
+    .image-preview img {
+        width: 100%;
+        max-height: 250px;
+        object-fit: cover;
+        border-radius: 10px;
+    }
+
+    .sticky-sidebar {
+        position: sticky;
+        top: 20px;
     }
     </style>
 
@@ -522,55 +708,80 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 <body>
 
-    <div class="container-fluid py-4">
+    <div class="page-header">
 
-        <div class="d-flex justify-content-between align-items-center mb-4">
+        <div class="container-fluid px-4">
 
-            <div>
+            <div class="d-flex justify-content-between align-items-center">
 
-                <h2 class="fw-bold mb-1">
-                    <i class="bi bi-pencil-square"></i>
-                    Modifier l'article
-                </h2>
+                <div>
 
-                <p class="text-muted mb-0">
-                    <?= htmlspecialchars($article['title']) ?>
-                </p>
+                    <h1 class="h3 mb-1">
 
-            </div>
+                        <i class="bi bi-pencil-square"></i>
 
-            <div class="d-flex gap-2">
+                        Modifier l'article
 
-                <a href="preview.php?id=<?= $id ?>" class="btn btn-outline-secondary">
-                    <i class="bi bi-eye"></i>
-                    Aperçu
-                </a>
+                    </h1>
 
-                <a href="index.php" class="btn btn-outline-dark">
-                    <i class="bi bi-arrow-left"></i>
-                    Retour
-                </a>
+                    <p class="text-muted mb-0">
+
+                        Modifiez le contenu et les paramètres de votre article.
+
+                    </p>
+
+                </div>
+
+                <div>
+
+                    <a href="index.php" class="btn btn-outline-secondary">
+
+                        <i class="bi bi-arrow-left"></i>
+
+                        Retour
+
+                    </a>
+
+                    <a href="preview.php?id=<?= $id ?>" target="_blank" class="btn btn-outline-primary">
+
+                        <i class="bi bi-eye"></i>
+
+                        Aperçu
+
+                    </a>
+
+                </div>
 
             </div>
 
         </div>
 
+    </div>
 
-        <?php if ($error): ?>
 
-        <div class="alert alert-danger">
-            <i class="bi bi-exclamation-triangle"></i>
-            <?= htmlspecialchars($error) ?>
+    <div class="container-fluid px-4">
+
+        <?php if (isset($_GET['updated'])): ?>
+
+        <div class="alert alert-success">
+
+            <i class="bi bi-check-circle"></i>
+
+            Article modifié avec succès.
+
         </div>
 
         <?php endif; ?>
 
 
-        <?php if (isset($_GET['updated'])): ?>
+        <?php if ($error): ?>
 
-        <div class="alert alert-success">
-            <i class="bi bi-check-circle"></i>
-            Article mis à jour avec succès.
+        <div class="alert alert-danger">
+
+            <i class="bi bi-exclamation-triangle"></i>
+
+            <?= htmlspecialchars($error) ?>
+
         </div>
 
         <?php endif; ?>
@@ -578,244 +789,388 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         <form method="POST" enctype="multipart/form-data" id="articleForm">
 
-            <div class="row g-4">
+            <div class="row">
+
+                <!-- CONTENU PRINCIPAL -->
 
                 <div class="col-lg-8">
 
-                    <div class="card-editor">
+                    <div class="editor-card">
 
                         <div class="mb-4">
 
-                            <label class="form-label fw-semibold">
-                                Titre *
+                            <label for="title" class="form-label fw-bold">
+                                Titre de l'article *
                             </label>
 
-                            <input type="text" name="title" class="form-control form-control-lg"
-                                value="<?= htmlspecialchars($article['title']) ?>" required>
+                            <input type="text" class="form-control form-control-lg" id="title" name="title"
+                                value="<?= htmlspecialchars($_POST['title'] ?? $article['title']) ?>"
+                                placeholder="Titre de votre article" required>
 
                         </div>
 
 
                         <div class="mb-4">
 
-                            <label class="form-label fw-semibold">
+                            <label for="slug" class="form-label fw-bold">
+                                Slug
+                            </label>
+
+                            <input type="text" class="form-control" id="slug" name="slug"
+                                value="<?= htmlspecialchars($_POST['slug'] ?? $article['slug']) ?>"
+                                placeholder="mon-article">
+
+                            <small class="text-muted">
+
+                                Laisser vide pour générer automatiquement à partir du titre.
+
+                            </small>
+
+                        </div>
+
+
+                        <div class="mb-4">
+
+                            <label for="excerpt" class="form-label fw-bold">
                                 Extrait
                             </label>
 
-                            <textarea name="excerpt" class="form-control"
-                                rows="3"><?= htmlspecialchars($article['excerpt'] ?? '') ?></textarea>
+                            <textarea class="form-control" id="excerpt" name="excerpt" rows="4"
+                                placeholder="Courte présentation de l'article..."><?= htmlspecialchars($_POST['excerpt'] ?? $article['excerpt'] ?? '') ?></textarea>
 
                         </div>
 
 
-                        <label class="form-label fw-semibold">
-                            Contenu *
-                        </label>
+                        <div class="mb-2">
+
+                            <label class="form-label fw-bold">
+
+                                Contenu *
+
+                            </label>
+
+                        </div>
+
 
                         <div id="editor"></div>
 
                         <textarea name="content" id="content"
-                            hidden><?= htmlspecialchars($article['content']) ?></textarea>
+                            hidden><?= htmlspecialchars($_POST['content'] ?? $article['content']) ?></textarea>
+
+
+                        <!-- SEO -->
+
+                        <hr class="my-5">
+
+                        <h5 class="mb-3">
+
+                            <i class="bi bi-search"></i>
+
+                            Référencement SEO
+
+                        </h5>
+
+
+                        <div class="mb-3">
+
+                            <label for="meta_title" class="form-label">
+                                Meta titre
+                            </label>
+
+                            <input type="text" class="form-control" id="meta_title" name="meta_title" maxlength="255"
+                                value="<?= htmlspecialchars($_POST['meta_title'] ?? $article['meta_title'] ?? '') ?>">
+
+                        </div>
+
+
+                        <div class="mb-3">
+
+                            <label for="meta_description" class="form-label">
+                                Meta description
+                            </label>
+
+                            <textarea class="form-control" id="meta_description" name="meta_description" rows="3"
+                                maxlength="500"><?= htmlspecialchars($_POST['meta_description'] ?? $article['meta_description'] ?? '') ?></textarea>
+
+                        </div>
+
+
+                        <div class="mb-3">
+
+                            <label for="meta_keywords" class="form-label">
+                                Mots-clés
+                            </label>
+
+                            <input type="text" class="form-control" id="meta_keywords" name="meta_keywords"
+                                value="<?= htmlspecialchars($_POST['meta_keywords'] ?? $article['meta_keywords'] ?? '') ?>"
+                                placeholder="actualité, Côte d'Ivoire, économie">
+
+                        </div>
 
                     </div>
 
                 </div>
 
 
+                <!-- SIDEBAR -->
+
                 <div class="col-lg-4">
 
+                    <div class="sticky-sidebar">
 
-                    <div class="side-card">
+                        <!-- PUBLICATION -->
 
-                        <h5 class="fw-bold mb-3">
-                            <i class="bi bi-send"></i>
-                            Publication
-                        </h5>
+                        <div class="sidebar-card">
 
-                        <select name="status" id="status" class="form-select mb-3">
+                            <h5 class="mb-3">
 
-                            <option value="draft" <?= $article['status'] === 'draft' ? 'selected' : '' ?>>
-                                Brouillon
-                            </option>
+                                <i class="bi bi-send"></i>
 
-                            <option value="pending" <?= $article['status'] === 'pending' ? 'selected' : '' ?>>
-                                En attente
-                            </option>
+                                Publication
 
-                            <option value="published" <?= $article['status'] === 'published' ? 'selected' : '' ?>>
-                                Publié
-                            </option>
-
-                            <option value="scheduled" <?= $article['status'] === 'scheduled' ? 'selected' : '' ?>>
-                                Programmé
-                            </option>
-
-                            <option value="archived" <?= $article['status'] === 'archived' ? 'selected' : '' ?>>
-                                Archivé
-                            </option>
-
-                        </select>
+                            </h5>
 
 
-                        <div id="scheduleBox" style="<?= $article['status'] === 'scheduled'
-        ? ''
-        : 'display:none;' ?>">
+                            <div class="mb-3">
 
-                            <label class="form-label">
-                                Date de publication
-                            </label>
+                                <label for="status" class="form-label">
+                                    Statut
+                                </label>
 
-                            <input type="datetime-local" name="scheduled_at" class="form-control" value="<?= $article['scheduled_at']
-        ? date('Y-m-d\TH:i', strtotime($article['scheduled_at']))
-        : '' ?>">
+                                <select class="form-select" id="status" name="status">
 
-                        </div>
+                                    <?php
+                                $currentStatus =
+                                    $_POST['status']
+                                    ?? $article['status'];
+                                ?>
 
+                                    <option value="draft" <?= $currentStatus === 'draft' ? 'selected' : '' ?>>
+                                        Brouillon
+                                    </option>
 
-                        <div class="form-check mt-3">
+                                    <option value="pending" <?= $currentStatus === 'pending' ? 'selected' : '' ?>>
+                                        En attente
+                                    </option>
 
-                            <input type="checkbox" name="featured" value="1" class="form-check-input" id="featured" <?= (int)$article['featured'] === 1
-        ? 'checked'
-        : '' ?>>
+                                    <option value="published" <?= $currentStatus === 'published' ? 'selected' : '' ?>>
+                                        Publié
+                                    </option>
 
-                            <label class="form-check-label" for="featured">
-                                <i class="bi bi-star-fill text-warning"></i>
-                                Article à la une
-                            </label>
+                                    <option value="scheduled" <?= $currentStatus === 'scheduled' ? 'selected' : '' ?>>
+                                        Programmé
+                                    </option>
 
-                        </div>
+                                    <option value="archived" <?= $currentStatus === 'archived' ? 'selected' : '' ?>>
+                                        Archivé
+                                    </option>
 
-                    </div>
+                                </select>
 
-
-                    <div class="side-card">
-
-                        <h5 class="fw-bold mb-3">
-                            <i class="bi bi-folder"></i>
-                            Catégorie
-                        </h5>
-
-                        <select name="category_id" class="form-select">
-
-                            <option value="">
-                                Sans catégorie
-                            </option>
-
-                            <?php foreach ($categories as $category): ?>
-
-                            <option value="<?= $category['id'] ?>" <?= (string)$article['category_id']
-        === (string)$category['id']
-        ? 'selected'
-        : '' ?>>
-
-                                <?= htmlspecialchars($category['name']) ?>
-
-                            </option>
-
-                            <?php endforeach; ?>
-
-                        </select>
-
-                    </div>
+                            </div>
 
 
-                    <div class="side-card">
+                            <div class="mb-3" id="scheduledContainer"
+                                style="<?= $currentStatus === 'scheduled' ? '' : 'display:none;' ?>">
 
-                        <h5 class="fw-bold mb-3">
-                            <i class="bi bi-tags"></i>
-                            Tags
-                        </h5>
+                                <label for="scheduled_at" class="form-label">
+                                    Date de publication
+                                </label>
 
-                        <div class="tag-box">
+                                <input type="datetime-local" class="form-control" id="scheduled_at" name="scheduled_at"
+                                    value="<?= htmlspecialchars(
+                                    $_POST['scheduled_at']
+                                    ?? (
+                                        !empty($article['scheduled_at'])
+                                            ? date('Y-m-d\TH:i', strtotime($article['scheduled_at']))
+                                            : ''
+                                    )
+                                ) ?>">
 
-                            <?php foreach ($tags as $tag): ?>
+                            </div>
 
-                            <div class="form-check mb-2">
 
-                                <input type="checkbox" name="tags[]" value="<?= $tag['id'] ?>" class="form-check-input"
-                                    id="tag<?= $tag['id'] ?>" <?= in_array(
-        (int)$tag['id'],
-        $selectedTags,
-        true
-    ) ? 'checked' : '' ?>>
+                            <div class="form-check mb-3">
 
-                                <label class="form-check-label" for="tag<?= $tag['id'] ?>">
+                                <input class="form-check-input" type="checkbox" id="featured" name="featured" <?= (
+                                    isset($_POST['featured'])
+                                    || (!isset($_POST['featured']) && $article['featured'])
+                                ) ? 'checked' : '' ?>>
 
-                                    <?= htmlspecialchars($tag['name']) ?>
+                                <label class="form-check-label" for="featured">
+
+                                    Mettre à la une
 
                                 </label>
 
                             </div>
 
-                            <?php endforeach; ?>
+
+                            <button type="submit" class="btn btn-primary w-100">
+
+                                <i class="bi bi-check-lg"></i>
+
+                                Enregistrer les modifications
+
+                            </button>
+
+                        </div>
+
+
+                        <!-- CATÉGORIE -->
+
+                        <div class="sidebar-card">
+
+                            <h5 class="mb-3">
+
+                                <i class="bi bi-folder"></i>
+
+                                Catégorie
+
+                            </h5>
+
+
+                            <select class="form-select" name="category_id">
+
+                                <option value="">
+                                    Sans catégorie
+                                </option>
+
+                                <?php
+                            $selectedCategory =
+                                $_POST['category_id']
+                                ?? $article['category_id'];
+                            ?>
+
+                                <?php foreach ($categories as $category): ?>
+
+                                <option value="<?= $category['id'] ?>"
+                                    <?= (int)$selectedCategory === (int)$category['id'] ? 'selected' : '' ?>>
+
+                                    <?= htmlspecialchars($category['name']) ?>
+
+                                </option>
+
+                                <?php endforeach; ?>
+
+                            </select>
+
+                        </div>
+
+
+                        <!-- TAGS -->
+
+                        <div class="sidebar-card">
+
+                            <h5 class="mb-3">
+
+                                <i class="bi bi-tags"></i>
+
+                                Tags
+
+                            </h5>
+
+
+                            <select class="form-select" name="tags[]" multiple size="7">
+
+                                <?php foreach ($tags as $tag): ?>
+
+                                <option value="<?= $tag['id'] ?>" <?= in_array(
+                                        (int)$tag['id'],
+                                        $selectedTags,
+                                        true
+                                    ) ? 'selected' : '' ?>>
+
+                                    <?= htmlspecialchars($tag['name']) ?>
+
+                                </option>
+
+                                <?php endforeach; ?>
+
+                            </select>
+
+                            <small class="text-muted">
+
+                                Maintenez Ctrl pour sélectionner plusieurs tags.
+
+                            </small>
+
+                        </div>
+
+
+                        <!-- IMAGE -->
+
+                        <div class="sidebar-card">
+
+                            <h5 class="mb-3">
+
+                                <i class="bi bi-image"></i>
+
+                                Image à la une
+
+                            </h5>
+
+
+                            <?php if ($currentImageUrl): ?>
+
+                            <div class="mb-3">
+
+                                <img src="<?= htmlspecialchars($currentImageUrl) ?>" class="current-image"
+                                    id="currentImage" alt="Image actuelle">
+
+                            </div>
+
+                            <?php endif; ?>
+
+
+                            <input type="hidden" name="featured_media_id" id="featured_media_id"
+                                value="<?= $currentMediaId ?: '' ?>">
+
+
+                            <button type="button" class="btn btn-outline-primary w-100 mb-2" data-bs-toggle="modal"
+                                data-bs-target="#mediaModal">
+
+                                <i class="bi bi-collection"></i>
+
+                                Choisir dans la médiathèque
+
+                            </button>
+
+
+                            <div class="text-center text-muted my-2">
+
+                                ou
+
+                            </div>
+
+
+                            <label for="featured_image" class="form-label">
+
+                                Importer une nouvelle image
+
+                            </label>
+
+
+                            <input type="file" class="form-control" id="featured_image" name="featured_image"
+                                accept="image/jpeg,image/png,image/webp,image/gif">
+
+
+                            <small class="text-muted d-block mt-2">
+
+                                JPG, PNG, WEBP ou GIF — maximum 5 Mo.
+
+                            </small>
+
+
+                            <div class="image-preview" id="imagePreview">
+
+                                <img src="" id="previewImage" alt="Aperçu">
+
+                            </div>
 
                         </div>
 
                     </div>
-
-
-                    <div class="side-card">
-
-                        <h5 class="fw-bold mb-3">
-                            <i class="bi bi-image"></i>
-                            Image principale
-                        </h5>
-
-                        <?php if (!empty($article['featured_image'])): ?>
-
-                        <img src="<?= BASE_URL ?>/public/<?= htmlspecialchars($article['featured_image']) ?>"
-                            class="current-image" alt="Image actuelle">
-
-                        <?php endif; ?>
-
-                        <input type="file" name="featured_image" class="form-control"
-                            accept="image/jpeg,image/png,image/webp,image/gif">
-
-                        <small class="text-muted">
-                            Laisser vide pour conserver l'image actuelle.
-                        </small>
-
-                    </div>
-
-
-                    <div class="side-card">
-
-                        <h5 class="fw-bold mb-3">
-                            <i class="bi bi-google"></i>
-                            SEO
-                        </h5>
-
-                        <label class="form-label">
-                            Meta titre
-                        </label>
-
-                        <input type="text" name="meta_title" class="form-control mb-3"
-                            value="<?= htmlspecialchars($article['meta_title'] ?? '') ?>">
-
-                        <label class="form-label">
-                            Meta description
-                        </label>
-
-                        <textarea name="meta_description" class="form-control mb-3"
-                            rows="3"><?= htmlspecialchars($article['meta_description'] ?? '') ?></textarea>
-
-                        <label class="form-label">
-                            Mots-clés
-                        </label>
-
-                        <input type="text" name="meta_keywords" class="form-control"
-                            value="<?= htmlspecialchars($article['meta_keywords'] ?? '') ?>">
-
-                    </div>
-
-
-                    <button type="submit" class="btn btn-primary btn-lg w-100">
-
-                        <i class="bi bi-save"></i>
-
-                        Enregistrer les modifications
-
-                    </button>
 
                 </div>
 
@@ -826,61 +1181,472 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
 
 
-    <script src="https://cdn.jsdelivr.net/npm/quill@2.0.3/dist/quill.js"></script>
+    <!-- MODAL MÉDIATHÈQUE -->
+
+    <div class="modal fade" id="mediaModal" tabindex="-1" aria-hidden="true">
+
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+
+            <div class="modal-content">
+
+                <div class="modal-header">
+
+                    <h5 class="modal-title">
+
+                        <i class="bi bi-images"></i>
+
+                        Choisir une image
+
+                    </h5>
+
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+
+                </div>
+
+
+                <div class="modal-body">
+
+                    <?php if (empty($mediaItems)): ?>
+
+                    <div class="alert alert-info">
+
+                        <i class="bi bi-info-circle"></i>
+
+                        Aucune image disponible dans la médiathèque.
+
+                        <a href="../media/upload.php" target="_blank">
+                            Ajouter une image
+                        </a>
+
+                    </div>
+
+                    <?php else: ?>
+
+                    <div class="row g-3">
+
+                        <?php foreach ($mediaItems as $media): ?>
+
+                        <?php
+
+                            $mediaUrl =
+                                BASE_URL
+                                . '/public/'
+                                . ltrim($media['file_path'], '/');
+
+                            $isSelected =
+                                $currentMediaId
+                                && (int)$currentMediaId === (int)$media['id'];
+
+                            ?>
+
+                        <div class="col-6 col-md-4 col-lg-3">
+
+                            <div class="card media-item h-100 <?= $isSelected ? 'selected' : '' ?>"
+                                data-media-id="<?= $media['id'] ?>" data-media-url="<?= htmlspecialchars($mediaUrl) ?>"
+                                data-media-name="<?= htmlspecialchars($media['original_name'] ?? '') ?>">
+
+                                <div class="card-body p-2">
+
+                                    <img src="<?= htmlspecialchars($mediaUrl) ?>" class="media-image"
+                                        alt="<?= htmlspecialchars($media['alt_text'] ?? '') ?>">
+
+                                    <div class="mt-2">
+
+                                        <div class="small fw-semibold text-truncate"
+                                            title="<?= htmlspecialchars($media['original_name'] ?? '') ?>">
+
+                                            <?= htmlspecialchars(
+                                                    $media['original_name']
+                                                    ?: 'Image'
+                                                ) ?>
+
+                                        </div>
+
+                                        <small class="text-muted">
+
+                                            <?= formatBytes(
+                                                    (int)$media['file_size']
+                                                ) ?>
+
+                                        </small>
+
+                                    </div>
+
+                                </div>
+
+                            </div>
+
+                        </div>
+
+                        <?php endforeach; ?>
+
+                    </div>
+
+                    <?php endif; ?>
+
+                </div>
+
+
+                <div class="modal-footer">
+
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">
+
+                        Annuler
+
+                    </button>
+
+                    <button type="button" class="btn btn-primary" id="selectMediaBtn" disabled>
+
+                        <i class="bi bi-check-lg"></i>
+
+                        Utiliser cette image
+
+                    </button>
+
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+
+    <script src="https://cdn.quilljs.com/2.0.2/quill.js"></script>
+
 
     <script>
-    const quill = new Quill('#editor', {
+    document.addEventListener('DOMContentLoaded', function() {
 
-        theme: 'snow',
+        /*
+        |--------------------------------------------------------------------------
+        | QUILL
+        |--------------------------------------------------------------------------
+        */
 
-        modules: {
-            toolbar: [
-                [{
-                    header: [1, 2, 3, false]
-                }],
-                ['bold', 'italic', 'underline', 'strike'],
-                [{
-                    list: 'ordered'
-                }, {
-                    list: 'bullet'
-                }],
-                [{
-                    align: []
-                }],
-                ['blockquote', 'code-block'],
-                ['link'],
-                ['clean']
-            ]
+        const contentField =
+            document.getElementById('content');
+
+        const quill =
+            new Quill('#editor', {
+
+                theme: 'snow',
+
+                modules: {
+
+                    toolbar: [
+
+                        [{
+                            header: [1, 2, 3, false]
+                        }],
+
+                        ['bold', 'italic', 'underline', 'strike'],
+
+                        [{
+                            color: []
+                        }, {
+                            background: []
+                        }],
+
+                        [{
+                            list: 'ordered'
+                        }, {
+                            list: 'bullet'
+                        }],
+
+                        [{
+                            align: []
+                        }],
+
+                        ['blockquote', 'link'],
+
+                        ['clean']
+
+                    ]
+
+                }
+
+            });
+
+
+        /*
+        | Charger le contenu existant
+        */
+
+        const existingContent =
+            contentField.value;
+
+        if (existingContent.trim() !== '') {
+
+            quill.root.innerHTML =
+                existingContent;
+
         }
 
-    });
 
-    quill.root.innerHTML =
-        document.getElementById('content').value;
+        /*
+        | Avant l'envoi du formulaire,
+        | récupérer le HTML de Quill.
+        */
+
+        document
+            .getElementById('articleForm')
+            .addEventListener('submit', function() {
+
+                contentField.value =
+                    quill.root.innerHTML;
+
+            });
 
 
-    document.getElementById('articleForm')
-        .addEventListener('submit', function() {
+        /*
+        |--------------------------------------------------------------------------
+        | STATUT / PROGRAMMATION
+        |--------------------------------------------------------------------------
+        */
 
-            document.getElementById('content').value =
-                quill.root.innerHTML;
+        const status =
+            document.getElementById('status');
+
+        const scheduledContainer =
+            document.getElementById('scheduledContainer');
+
+        function updateScheduledVisibility() {
+
+            if (status.value === 'scheduled') {
+
+                scheduledContainer.style.display =
+                    'block';
+
+            } else {
+
+                scheduledContainer.style.display =
+                    'none';
+
+            }
+
+        }
+
+        status.addEventListener(
+            'change',
+            updateScheduledVisibility
+        );
+
+        updateScheduledVisibility();
+
+
+        /*
+        |--------------------------------------------------------------------------
+        | APERÇU NOUVELLE IMAGE
+        |--------------------------------------------------------------------------
+        */
+
+        const fileInput =
+            document.getElementById('featured_image');
+
+        const imagePreview =
+            document.getElementById('imagePreview');
+
+        const previewImage =
+            document.getElementById('previewImage');
+
+        const currentImage =
+            document.getElementById('currentImage');
+
+
+        fileInput.addEventListener(
+            'change',
+            function() {
+
+                const file =
+                    this.files[0];
+
+                if (!file) {
+                    return;
+                }
+
+                const reader =
+                    new FileReader();
+
+                reader.onload =
+                    function(event) {
+
+                        previewImage.src =
+                            event.target.result;
+
+                        imagePreview.style.display =
+                            'block';
+
+                        if (currentImage) {
+
+                            currentImage.style.display =
+                                'none';
+
+                        }
+
+                    };
+
+                reader.readAsDataURL(file);
+
+
+                /*
+                | Une nouvelle image est prioritaire.
+                | On désélectionne donc la médiathèque.
+                */
+
+                document
+                    .getElementById('featured_media_id')
+                    .value = '';
+
+                document
+                    .querySelectorAll('.media-item.selected')
+                    .forEach(function(item) {
+
+                        item.classList.remove('selected');
+
+                    });
+
+            }
+        );
+
+
+        /*
+        |--------------------------------------------------------------------------
+        | MÉDIATHÈQUE
+        |--------------------------------------------------------------------------
+        */
+
+        let selectedMedia = null;
+
+        const mediaItems =
+            document.querySelectorAll('.media-item');
+
+        const selectMediaBtn =
+            document.getElementById('selectMediaBtn');
+
+        const mediaInput =
+            document.getElementById('featured_media_id');
+
+
+        mediaItems.forEach(function(item) {
+
+            item.addEventListener(
+                'click',
+                function() {
+
+                    mediaItems.forEach(function(other) {
+
+                        other.classList.remove(
+                            'selected'
+                        );
+
+                    });
+
+                    this.classList.add('selected');
+
+                    selectedMedia = {
+
+                        id: this.dataset.mediaId,
+
+                        url: this.dataset.mediaUrl,
+
+                        name: this.dataset.mediaName
+
+                    };
+
+                    selectMediaBtn.disabled =
+                        false;
+
+                }
+            );
 
         });
 
 
-    const status =
-        document.getElementById('status');
+        selectMediaBtn.addEventListener(
+            'click',
+            function() {
 
-    const scheduleBox =
-        document.getElementById('scheduleBox');
+                if (!selectedMedia) {
+                    return;
+                }
+
+                mediaInput.value =
+                    selectedMedia.id;
 
 
-    status.addEventListener('change', function() {
+                /*
+                | Si une image de la médiathèque est choisie,
+                | on annule l'upload local.
+                */
 
-        scheduleBox.style.display =
-            this.value === 'scheduled' ?
-            'block' :
-            'none';
+                fileInput.value = '';
+
+                imagePreview.style.display =
+                    'none';
+
+
+                if (currentImage) {
+
+                    currentImage.src =
+                        selectedMedia.url;
+
+                    currentImage.style.display =
+                        'block';
+
+                } else {
+
+                    /*
+                    | Création dynamique de l'aperçu
+                    */
+
+                    const image =
+                        document.createElement('img');
+
+                    image.id =
+                        'currentImage';
+
+                    image.src =
+                        selectedMedia.url;
+
+                    image.className =
+                        'current-image';
+
+                    image.alt =
+                        selectedMedia.name;
+
+                    fileInput
+                        .parentNode
+                        .insertBefore(
+                            image,
+                            fileInput
+                        );
+
+                }
+
+
+                /*
+                | Fermer la fenêtre
+                */
+
+                const modalElement =
+                    document.getElementById(
+                        'mediaModal'
+                    );
+
+                const modal =
+                    bootstrap.Modal.getInstance(
+                        modalElement
+                    );
+
+                if (modal) {
+                    modal.hide();
+                }
+
+            }
+        );
 
     });
     </script>
